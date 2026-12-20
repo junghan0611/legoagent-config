@@ -72,6 +72,46 @@ void main() {
     },
   );
 
+  testWidgets('held motor buttons change color until release or cancel', (
+    tester,
+  ) async {
+    final sent = <String>[];
+    await tester.pumpWidget(
+      MaterialApp(home: HomeScreen(testSend: (line) async => sent.add(line))),
+    );
+    final drive = find.byIcon(Icons.arrow_upward);
+    final aux = find.byIcon(Icons.keyboard_double_arrow_left);
+    Color? background(Finder icon) {
+      final box = find
+          .ancestor(of: icon, matching: find.byType(Container))
+          .first;
+      return (tester.widget<Container>(box).decoration as BoxDecoration).color;
+    }
+
+    final scheme = Theme.of(tester.element(drive)).colorScheme;
+    final drivePress = await tester.startGesture(tester.getCenter(drive));
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(background(drive), scheme.secondary);
+    expect(background(aux), scheme.tertiaryContainer);
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(background(drive), scheme.secondary);
+    expect(sent, ['drv rev']);
+    await drivePress.up();
+    await tester.pump();
+    expect(background(drive), scheme.secondaryContainer);
+    expect(sent, ['drv rev', 'drv stp']);
+
+    sent.clear();
+    final auxPress = await tester.startGesture(tester.getCenter(aux));
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(background(aux), scheme.tertiary);
+    expect(background(drive), scheme.secondaryContainer);
+    await auxPress.cancel();
+    await tester.pump();
+    expect(background(aux), scheme.tertiaryContainer);
+    expect(sent, ['aux lft', 'aux stp']);
+  });
+
   testWidgets('piano and text send bounded single-line commands', (
     tester,
   ) async {
@@ -212,6 +252,8 @@ void main() {
       expect(find.text('버전: $appVersion'), findsOneWidget);
       expect(find.text('빌드 시각: $buildTime'), findsOneWidget);
       for (final entry in [
+        '2026-12-20 · 1.1.5+7',
+        '2026-12-20 · 1.1.4+6',
         '2026-12-20 · 1.1.3+5',
         '2026-12-20 · 1.1.2+4',
         '2026-11-08 · 1.1.1+3',
@@ -361,8 +403,8 @@ void main() {
       final driveLines = {
         Icons.arrow_upward: 'drv rev',
         Icons.arrow_downward: 'drv fwd',
-        Icons.arrow_back: 'drv rgt',
-        Icons.arrow_forward: 'drv lft',
+        Icons.arrow_back: 'drv lft',
+        Icons.arrow_forward: 'drv rgt',
       };
       for (final entry in driveLines.entries) {
         final drive = await tester.startGesture(

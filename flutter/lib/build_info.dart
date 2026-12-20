@@ -6,6 +6,8 @@ const buildTime = _buildTime == '' ? '빌드 시각 미기록' : _buildTime;
 
 /// 새 릴리스는 위에 추가하고 이전 항목은 보존한다.
 const changelog = <({String date, String version, String changes})>[
+  (date: '2026-12-20', version: '1.1.5+7', changes: '방향 버튼을 누르는 동안 눌림 색상 표시'),
+  (date: '2026-12-20', version: '1.1.4+6', changes: '좌우 제자리 회전 방향 정정'),
   (
     date: '2026-12-20',
     version: '1.1.3+5',

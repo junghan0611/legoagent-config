@@ -1132,9 +1132,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            cell(_DirButton(Icons.arrow_back, 'drv rgt', this)),
+            // 차체의 앞을 반대로 써도 제자리 회전 방향은 뒤집지 않는다.
+            cell(_DirButton(Icons.arrow_back, 'drv lft', this)),
             cell(_CenterStop(this)),
-            cell(_DirButton(Icons.arrow_forward, 'drv lft', this)),
+            cell(_DirButton(Icons.arrow_forward, 'drv rgt', this)),
           ],
         ),
         Row(
@@ -1217,7 +1218,7 @@ class _PadCell extends StatelessWidget {
   }
 }
 
-class _DirButton extends StatelessWidget {
+class _DirButton extends StatefulWidget {
   final IconData icon;
   final String pressLine;
   final _HomeScreenState owner;
@@ -1232,27 +1233,40 @@ class _DirButton extends StatelessWidget {
   });
 
   @override
+  State<_DirButton> createState() => _DirButtonState();
+}
+
+class _DirButtonState extends State<_DirButton> {
+  bool _pressed = false;
+
+  void _release() {
+    if (_pressed) setState(() => _pressed = false);
+    widget.owner._writeLine(widget.stopLine);
+  }
+
+  @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final background = widget.tertiary
+        ? (_pressed ? scheme.tertiary : scheme.tertiaryContainer)
+        : (_pressed ? scheme.secondary : scheme.secondaryContainer);
+    final foreground = widget.tertiary
+        ? (_pressed ? scheme.onTertiary : scheme.onTertiaryContainer)
+        : (_pressed ? scheme.onSecondary : scheme.onSecondaryContainer);
     return GestureDetector(
-      onTapDown: (_) => owner._writeLine(pressLine),
-      onTapUp: (_) => owner._writeLine(stopLine),
-      onTapCancel: () => owner._writeLine(stopLine),
+      onTapDown: (_) {
+        setState(() => _pressed = true);
+        widget.owner._writeLine(widget.pressLine);
+      },
+      onTapUp: (_) => _release(),
+      onTapCancel: _release,
       child: Container(
         margin: const EdgeInsets.all(4),
         decoration: BoxDecoration(
-          color: tertiary
-              ? scheme.tertiaryContainer
-              : scheme.secondaryContainer,
+          color: background,
           borderRadius: BorderRadius.circular(14),
         ),
-        child: Icon(
-          icon,
-          size: 40,
-          color: tertiary
-              ? scheme.onTertiaryContainer
-              : scheme.onSecondaryContainer,
-        ),
+        child: Icon(widget.icon, size: 40, color: foreground),
       ),
     );
   }
