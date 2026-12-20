@@ -6,6 +6,12 @@ const buildTime = _buildTime == '' ? '빌드 시각 미기록' : _buildTime;
 
 /// 새 릴리스는 위에 추가하고 이전 항목은 보존한다.
 const changelog = <({String date, String version, String changes})>[
+  (
+    date: '2026-12-20',
+    version: '1.1.3+5',
+    changes: 'Hub 선택 후 자동 시작, 기본 라이트, 오른쪽 끝 주행·화살표 반전, 넓은 가로 두 옥타브',
+  ),
+  (date: '2026-12-20', version: '1.1.2+4', changes: '가로 고정, 오른쪽 주행 패드'),
   (date: '2026-11-08', version: '1.1.1+3', changes: '실제 포트 정정, 피아노 검은건반 추가'),
   (
     date: '2026-11-08',

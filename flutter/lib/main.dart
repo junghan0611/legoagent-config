@@ -24,18 +24,18 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import 'build_info.dart';
+import 'hub_startup.dart';
 
 const pybricksServiceUuid = 'c5f50001-8280-46da-89f4-6d8051e4aeef';
 const pybricksCommandEventUuid = 'c5f50002-8280-46da-89f4-6d8051e4aeef';
 
-// 테마 모드 — 폰 디스플레이가 오래돼 흰 바탕이 잘 안 보인다.
-// 기본 다크로 켜고, 설정/스캔화면 토글로 라이트 전환 가능.
-final themeNotifier = ValueNotifier<ThemeMode>(ThemeMode.dark);
+// 첫 실행은 라이트. 필요하면 스캔/설정에서 다크로 전환한다.
+final themeNotifier = ValueNotifier<ThemeMode>(ThemeMode.light);
 
 void _toggleTheme() {
   themeNotifier.value = themeNotifier.value == ThemeMode.dark
@@ -77,11 +77,17 @@ class LegoAgentApp extends StatelessWidget {
 }
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key, this.testSend, this.testMtu = 23});
+  const HomeScreen({
+    super.key,
+    this.testSend,
+    this.testMtu = 23,
+    this.testReady = true,
+  });
 
   /// 하드웨어 없이 위젯과 명령 경계를 검증한다.
   final Future<void> Function(String line)? testSend;
   final int testMtu;
+  final bool testReady;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -95,16 +101,38 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   BluetoothCharacteristic? _commandEvent;
   int? _mtu;
   String _lastWrite = '';
+  HubStartup? _startup;
+  Future<void> _writeTail = Future<void>.value();
+  bool _disconnecting = false;
+  bool get _ready =>
+      widget.testSend != null ? widget.testReady : (_startup?.ready ?? false);
 
-  // Hub state — bat 폴링 + emit() 라인 누적
+  // Hub state — 수동 bat 조회 + emit() 라인
   int? _batteryMv;
   int? _batteryMa;
   DateTime? _batteryAt;
   String _lastHubLine = '';
-  String _notifyBuf = '';
   final _textController = TextEditingController();
   String? _textError;
   VoidCallback? _refreshSettings;
+  ({bool landscape, bool wide})? _controlLayout;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final size = MediaQuery.sizeOf(context);
+    final landscape = size.width > size.height;
+    final layout = (landscape: landscape, wide: landscape && size.width >= 600);
+    if (_controlLayout != null &&
+        _controlLayout != layout &&
+        (_connectedDevice != null || widget.testSend != null)) {
+      // 화면 재배치로 누르던 버튼이 사라지면 제스처 종료를 기다리지 않는다.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _emergencyStop();
+      });
+    }
+    _controlLayout = layout;
+  }
 
   StreamSubscription<List<ScanResult>>? _scanSub;
   StreamSubscription<BluetoothConnectionState>? _connSub;
@@ -122,8 +150,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   @override
   void dispose() {
-    // 화면이 사라지기 직전 best-effort stop — 앱 강제 종료/네비게이션 모두 커버
+    // 콜백이 전달될 때의 best-effort stop. 강제 종료까지 보장하지 않는다.
     _emergencyStop();
+    _startup?.close();
     WidgetsBinding.instance.removeObserver(this);
     _scanSub?.cancel();
     _connSub?.cancel();
@@ -165,8 +194,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // ---- Scan/Connect ----
 
   Future<void> _startScan() async {
-    if (!await _ensurePermissions()) return;
+    if (!await _ensurePermissions() || !mounted || _startup != null) return;
     final adapterState = await FlutterBluePlus.adapterState.first;
+    if (!mounted || _startup != null) return;
     if (adapterState != BluetoothAdapterState.on) {
       setState(() => _status = 'BLE OFF — 시스템 설정에서 Bluetooth 켜기');
       return;
@@ -189,7 +219,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         withServices: [Guid(pybricksServiceUuid)],
         timeout: const Duration(seconds: 10),
       );
-      if (mounted && _connectedDevice == null) {
+      if (mounted && _startup == null) {
         setState(
           () => _status = _results.isEmpty
               ? '스캔 완료 — Hub 미발견. 허브 켜고 노트북 BLE 끊었는지 확인'
@@ -202,103 +232,127 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _connect(BluetoothDevice device) async {
-    await FlutterBluePlus.stopScan();
-    setState(() => _status = 'connecting → ${_displayName(device)} …');
+    // Double taps and late callbacks cannot replace the current BLE session.
+    if (_startup != null) return;
+    late final HubStartup session;
+    bool current() => mounted && identical(_startup, session);
+    session = HubStartup(
+      onChanged: () {
+        if (!current()) return;
+        setState(() {});
+        _refreshSettings?.call();
+      },
+      onLine: (line) {
+        if (current()) _onHubLine(line);
+      },
+    );
+    setState(() {
+      _startup = session;
+      _status = 'connecting → ${_displayName(device)} …';
+    });
     try {
+      await FlutterBluePlus.stopScan();
+      if (!current()) return;
       await device.connect(timeout: const Duration(seconds: 15));
-      final mtu = await device.requestMtu(247);
-      setState(() {
-        _mtu = mtu;
-        _status = 'connected (MTU=$mtu) — discovering services…';
+      if (!current()) {
+        await device.disconnect();
+        return;
+      }
+      _connSub = device.connectionState.listen((state) {
+        if (current() && state == BluetoothConnectionState.disconnected) {
+          _endConnection(session, '연결 끊김 — Hub를 다시 선택하세요');
+        }
       });
+      final mtu = await device.requestMtu(247);
+      if (!current()) return;
       final services = await device.discoverServices();
+      if (!current()) return;
       final svc = services.firstWhere(
-        (s) =>
-            s.uuid.toString().toLowerCase() ==
-            pybricksServiceUuid.toLowerCase(),
-        orElse: () => throw StateError(
-          'Pybricks service ($pybricksServiceUuid) not found',
-        ),
+        (s) => s.uuid.toString().toLowerCase() == pybricksServiceUuid,
+        orElse: () => throw StateError('Pybricks service not found'),
       );
       final char = svc.characteristics.firstWhere(
-        (c) =>
-            c.uuid.toString().toLowerCase() ==
-            pybricksCommandEventUuid.toLowerCase(),
+        (c) => c.uuid.toString().toLowerCase() == pybricksCommandEventUuid,
         orElse: () =>
             throw StateError('command/event characteristic not found'),
       );
-      _connSub = device.connectionState.listen((s) {
-        if (s == BluetoothConnectionState.disconnected && mounted) {
-          _stopHubTelemetry();
-          setState(() {
-            _status = 'disconnected';
-            _commandEvent = null;
-            _connectedDevice = null;
-            _mtu = null;
-            _lastWrite = '';
-            _batteryMv = null;
-            _batteryMa = null;
-            _batteryAt = null;
-            _lastHubLine = '';
-            _notifyBuf = '';
-          });
-          _refreshSettings?.call();
-        }
+      // Subscribe before enabling notifications, without the plugin's cached value.
+      _notifySub = char.onValueReceived.listen((bytes) {
+        if (current()) session.onNotify(bytes);
       });
-
-      // notify 구독: Pybricks event 0x01 = WRITE_STDOUT (program emit)
-      await char.setNotifyValue(true);
-      _notifySub = char.lastValueStream.listen(_onNotify);
-
-      if (!mounted) return;
+      if (!await char.setNotifyValue(true)) {
+        throw StateError('Pybricks notify not enabled');
+      }
+      if (!current()) return;
       setState(() {
         _connectedDevice = device;
         _commandEvent = char;
-        _status = 'READY — Start slot 0 → 버튼을 누르면 허브가 응답합니다';
+        _mtu = mtu;
       });
-      // 배터리/상태는 자동 폴링하지 않는다. 아이가 Refresh를 누르면 응답이 온다.
+      await session.start(
+        (bytes, dispatch) => _writeCommand(
+          bytes,
+          'START slot 0',
+          fail: true,
+          allowed: () => !_disconnecting && dispatch(),
+        ),
+      );
+      // Hub OK / Battery remain manual actions.
     } catch (e) {
-      if (mounted) setState(() => _status = 'connect error: $e');
+      if (!current()) return;
       try {
         await device.disconnect();
       } catch (_) {}
+      if (current()) _endConnection(session, 'connect error: $e');
     }
   }
 
   Future<void> _disconnect() async {
+    final session = _startup;
+    final device = _connectedDevice;
+    if (session == null || device == null || _disconnecting) return;
+    setState(() => _disconnecting = true);
     await _emergencyStop();
-    _stopHubTelemetry();
-    final d = _connectedDevice;
-    if (d == null) return;
+    if (!mounted || !identical(_startup, session)) return;
     try {
-      await d.disconnect();
-    } catch (_) {}
+      await device.disconnect();
+      if (mounted && identical(_startup, session)) {
+        _endConnection(session, '연결 해제 — Hub를 다시 선택하세요');
+      }
+    } catch (e) {
+      if (mounted && identical(_startup, session)) {
+        setState(() {
+          _disconnecting = false;
+          _lastWrite = '연결 해제 실패: $e';
+        });
+        _refreshSettings?.call();
+      }
+    }
   }
 
-  void _stopHubTelemetry() {
+  void _endConnection(HubStartup session, String status) {
+    session.close();
     _notifySub?.cancel();
     _notifySub = null;
+    _connSub?.cancel();
+    _connSub = null;
+    setState(() {
+      _startup = null;
+      _disconnecting = false;
+      _status = status;
+      _commandEvent = null;
+      _connectedDevice = null;
+      _mtu = null;
+      _lastWrite = '';
+      _batteryMv = null;
+      _batteryMa = null;
+      _batteryAt = null;
+      _lastHubLine = '';
+    });
+    _refreshSettings?.call();
   }
 
   // ---- Notify (hub → app) ----
-
-  void _onNotify(List<int> bytes) {
-    if (bytes.isEmpty) return;
-    // Pybricks event byte: 0x00=STATUS_REPORT, 0x01=WRITE_STDOUT.
-    // 우리는 stdout만 읽는다.
-    if (bytes.first != 0x01) return;
-    final chunk = utf8.decode(bytes.sublist(1), allowMalformed: true);
-    _notifyBuf += chunk;
-    while (true) {
-      final nl = _notifyBuf.indexOf('\n');
-      if (nl < 0) break;
-      final raw = _notifyBuf.substring(0, nl);
-      _notifyBuf = _notifyBuf.substring(nl + 1);
-      final line = raw.replaceAll('\r', '').trim();
-      if (line.isEmpty) continue;
-      _onHubLine(line);
-    }
-  }
 
   void _onHubLine(String line) {
     if (!mounted) return;
@@ -327,38 +381,85 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   // ---- Write helpers ----
 
-  Future<void> _writeCommand(List<int> bytes, String label) async {
+  Future<void> _writeCommand(
+    List<int> bytes,
+    String label, {
+    bool fail = false,
+    bool Function()? allowed,
+  }) async {
     final char = _commandEvent;
-    if (char == null) return;
-    try {
-      await char.write(bytes, withoutResponse: false);
-      if (mounted) {
-        setState(() => _lastWrite = '✓ $label');
-        _refreshSettings?.call();
-      }
-    } catch (e) {
-      if (mounted) {
-        setState(() => _lastWrite = '✗ $label: $e');
-        _refreshSettings?.call();
-      }
+    final session = _startup;
+    if (char == null) {
+      if (fail) throw StateError('command/event characteristic not ready');
+      return;
     }
+    void report(String message) {
+      if (!mounted || !identical(_startup, session)) return;
+      setState(() => _lastWrite = message);
+      _refreshSettings?.call();
+    }
+
+    // Check again at dispatch, not just before queueing, so a command from
+    // an old screen/connection cannot reach a newly selected hub.
+    final task = _writeTail.then((_) async {
+      if (!identical(_startup, session) || !(allowed?.call() ?? true)) return;
+      try {
+        await char.write(bytes, withoutResponse: false, timeout: fail ? 4 : 15);
+        report('✓ $label');
+      } catch (e) {
+        report('✗ $label: $e');
+        if (fail) rethrow;
+      }
+    });
+    _writeTail = task.then<void>((_) {}, onError: (Object _) {});
+    return task;
   }
 
-  Future<void> _startSlot0() => _writeCommand([0x01, 0x00], 'START slot 0');
+  List<int> _lineBytes(String line) => [0x06, ...utf8.encode('$line\n')];
+
+  Future<void> _manualHubOk() async {
+    if (_ready) return _writeLine('hub info');
+    final session = _startup;
+    if (_disconnecting || session == null) return;
+    await session.check(
+      (dispatch) => _writeCommand(
+        _lineBytes('hub info'),
+        'hub info',
+        fail: true,
+        allowed: () => !_disconnecting && dispatch(),
+      ),
+    );
+  }
 
   Future<void> _writeLine(String line) async {
+    final stop = line == 'drv stp' || line == 'aux stp';
+    bool allowed() => stop || (_ready && !_disconnecting);
+    if (!allowed()) return;
     if (widget.testSend != null) {
       await widget.testSend!(line);
       return;
     }
-    await _writeCommand([0x06, ...utf8.encode('$line\n')], line);
+    await _writeCommand(
+      _lineBytes(line),
+      line,
+      allowed: () => stop || (mounted && allowed()),
+    );
   }
 
   Future<void> _emergencyStop() async {
-    // 각각의 완전한 줄을 별도 패킷으로 보낸다 (기본 MTU 23 포함).
+    // 준비 확인은 구동만 막는다. BLE가 열려 있으면 정지는 항상 시도한다.
+    if (_commandEvent == null && widget.testSend == null) return;
+    final session = _startup;
+    final send = widget.testSend;
+    // 정지를 시작한 세션에만, 각각의 완전한 줄을 별도 패킷으로 보낸다.
     for (final line in ['drv stp', 'aux stp']) {
+      if (!identical(_startup, session)) return;
       try {
-        await _writeLine(line);
+        if (send != null) {
+          await send(line);
+        } else {
+          await _writeCommand(_lineBytes(line), line);
+        }
       } catch (_) {
         // 하나가 실패해도 다른 모터 정지는 계속 시도한다.
       }
@@ -405,7 +506,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               ),
               const SizedBox(height: 16),
               FilledButton.icon(
-                onPressed: !_scanning ? _startScan : null,
+                onPressed: !_scanning && _startup == null ? _startScan : null,
                 icon: _scanning
                     ? const SizedBox(
                         width: 16,
@@ -428,6 +529,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // 디바이스 이름·MTU·배터리·last line 같은 메타는 설정 시트로 숨긴다.
   Widget _buildConnectedScaffold(BuildContext context) {
     final theme = Theme.of(context);
+    final layout = _controlLayout!;
     return DefaultTabController(
       length: 4,
       child: Scaffold(
@@ -465,22 +567,98 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               onPressed: () => _openSettingsPage(context),
             ),
           ],
-          bottom: TabBar(
-            onTap: (_) => _emergencyStop(),
-            tabs: const [
-              Tab(icon: Icon(Icons.directions_car), text: '운전'),
-              Tab(icon: Icon(Icons.piano), text: '피아노'),
-              Tab(icon: Icon(Icons.text_fields), text: '글자'),
-              Tab(icon: Icon(Icons.lightbulb), text: '조명'),
-            ],
-          ),
+          bottom: !_ready || _disconnecting
+              ? null
+              : TabBar(
+                  onTap: (_) => _emergencyStop(),
+                  tabs: [
+                    _playTab(Icons.directions_car, '운전', layout.landscape),
+                    _playTab(Icons.piano, '피아노', layout.landscape),
+                    _playTab(Icons.text_fields, '글자', layout.landscape),
+                    _playTab(Icons.lightbulb, '조명', layout.landscape),
+                  ],
+                ),
         ),
         body: SafeArea(
-          child: TabBarView(
-            physics: const NeverScrollableScrollPhysics(),
-            children: [_driveTab(theme), _pianoTab(), _textTab(), _fxTab()],
-          ),
+          child: !_ready || _disconnecting
+              ? _startupPanel()
+              : TabBarView(
+                  physics: const NeverScrollableScrollPhysics(),
+                  children: [
+                    KeyedSubtree(
+                      key: ValueKey(layout),
+                      child: _driveTab(
+                        theme,
+                        landscape: layout.landscape,
+                        wide: layout.wide,
+                      ),
+                    ),
+                    _pianoTab(landscape: layout.landscape),
+                    _textTab(wide: layout.wide),
+                    _fxTab(wide: layout.wide),
+                  ],
+                ),
         ),
+      ),
+    );
+  }
+
+  String get _startupMessage {
+    if (_disconnecting) return '연결 해제 중…';
+    final session = _startup;
+    return switch (session?.state) {
+      HubStartupState.preparing || HubStartupState.starting => '허브 프로그램 시작 중…',
+      HubStartupState.ready => '허브 준비 완료',
+      HubStartupState.checking => 'Hub OK 응답 대기 중…',
+      HubStartupState.startFailed when session?.programRunning == true =>
+        '이미 실행 중인 프로그램이 있어요. Hub OK로 확인하세요.',
+      HubStartupState.startFailed => 'slot 0 시작 실패. Hub OK로 확인하거나 다시 연결하세요.',
+      HubStartupState.startTimedOut => '허브 준비 응답 없음. Hub OK로 확인하거나 다시 연결하세요.',
+      HubStartupState.checkFailed =>
+        'Hub OK 확인 실패. slot 0에 main.py를 저장하고 다시 연결하세요.',
+      HubStartupState.stopped => '허브 프로그램이 멈췄어요. 다시 연결하세요.',
+      null => widget.testSend != null ? '허브 준비 완료' : '연결 끊김',
+    };
+  }
+
+  Widget _startupPanel() {
+    final session = _startup;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(_startupMessage, textAlign: TextAlign.center),
+            if (session?.state == HubStartupState.starting)
+              const Text(
+                'slot 0에 저장된 main.py가 필요해요.',
+                textAlign: TextAlign.center,
+              ),
+            if (session?.canCheck ?? false)
+              _quickButton('Hub OK', _manualHubOk),
+            if (!_disconnecting) _quickButton('연결 끊고 다시 선택', _disconnect),
+            if (_lastWrite.isNotEmpty)
+              Text(_lastWrite, maxLines: 2, overflow: TextOverflow.ellipsis),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _playTab(IconData icon, String label, bool landscape) {
+    if (!landscape) return Tab(icon: Icon(icon), text: label);
+    return Tab(
+      height: 48,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 20),
+          const SizedBox(width: 6),
+          Flexible(
+            child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
+          ),
+        ],
       ),
     );
   }
@@ -516,6 +694,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                           style: theme.textTheme.titleSmall,
                         ),
                         const SizedBox(height: 6),
+                        Text(
+                          _startupMessage,
+                          style: theme.textTheme.titleSmall,
+                        ),
                         Text(batLine, style: theme.textTheme.titleSmall),
                         if (_lastHubLine.isNotEmpty) ...[
                           const SizedBox(height: 4),
@@ -536,19 +718,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                           runSpacing: 8,
                           alignment: WrapAlignment.center,
                           children: [
-                            _quickButton('Start slot 0', _startSlot0),
                             _quickButton(
                               'Hub OK',
-                              () => _writeLine('hub info'),
+                              !_disconnecting &&
+                                      (_ready || (_startup?.canCheck ?? false))
+                                  ? _manualHubOk
+                                  : null,
                             ),
-                            _quickButton('🔄 Battery', () async {
-                              await _writeLine('bat');
-                              // emit가 비동기로 도착해 _batteryMv 가 갱신된 직후 sheet도 다시 그린다.
-                              await Future<void>.delayed(
-                                const Duration(milliseconds: 300),
-                              );
-                              if (ctx.mounted) setSheetState(() {});
-                            }),
+                            _quickButton(
+                              '🔄 Battery',
+                              _ready && !_disconnecting
+                                  ? () => _writeLine('bat')
+                                  : null,
+                            ),
                           ],
                         ),
                         const SizedBox(height: 12),
@@ -623,76 +805,159 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           title: Text(_displayName(r.device)),
           subtitle: Text('${r.device.remoteId}  RSSI ${r.rssi}'),
           trailing: const Icon(Icons.chevron_right),
-          onTap: () => _connect(r.device),
+          onTap: _startup == null ? () => _connect(r.device) : null,
         );
       },
     );
   }
 
-  Widget _driveTab(ThemeData theme) {
-    return LayoutBuilder(
-      builder: (context, size) => Center(
+  Widget _driveTab(
+    ThemeData theme, {
+    required bool landscape,
+    required bool wide,
+  }) {
+    const hint = '누름 = 진행, 뗌 = 정지';
+    if (!landscape) {
+      return Center(
         child: FittedBox(
           fit: BoxFit.scaleDown,
-          child: size.maxHeight < 300
-              ? Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [_auxRow(theme), _drivePad()],
-                )
-              : Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text('누름 = 진행, 뗌 = 정지', style: theme.textTheme.titleSmall),
-                    const SizedBox(height: 8),
-                    _auxRow(theme),
-                    const SizedBox(height: 8),
-                    _drivePad(),
-                  ],
-                ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(hint, style: theme.textTheme.titleSmall),
+              const SizedBox(height: 8),
+              _auxRow(theme),
+              const SizedBox(height: 8),
+              _drivePad(),
+            ],
+          ),
         ),
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.only(right: 12),
+      child: Row(
+        children: [
+          Expanded(
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: _auxRow(theme, cellSize: wide ? 120 : 88, gap: 12),
+            ),
+          ),
+          Expanded(
+            child: FittedBox(
+              alignment: Alignment.centerRight,
+              fit: BoxFit.scaleDown,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (wide) ...[
+                    Text(hint, style: theme.textTheme.titleMedium),
+                    const SizedBox(height: 8),
+                  ],
+                  _drivePad(cellSize: wide ? 120 : 88),
+                ],
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
 
-  Widget _pianoTab() {
-    const notes = ['C4', 'D4', 'E4', 'F4', 'G4', 'A4', 'B4', 'C5'];
-    const names = ['도', '레', '미', '파', '솔', '라', '시', '도'];
-    const sharps = ['C#4', 'D#4', 'F#4', 'G#4', 'A#4'];
-    const boundaries = [1, 2, 4, 5, 6];
+  Widget _pianoTab({required bool landscape}) {
+    const names = ['도', '레', '미', '파', '솔', '라', '시'];
+    const whites = [
+      'C4',
+      'D4',
+      'E4',
+      'F4',
+      'G4',
+      'A4',
+      'B4',
+      'C5',
+      'D5',
+      'E5',
+      'F5',
+      'G5',
+      'A5',
+      'B5',
+      'C6',
+    ];
+    const blacks = {
+      1: 'C#4',
+      2: 'D#4',
+      4: 'F#4',
+      5: 'G#4',
+      6: 'A#4',
+      8: 'C#5',
+      9: 'D#5',
+      11: 'F#5',
+      12: 'G#5',
+      13: 'A#5',
+    };
+    // The installed hub supports snd note through C5 and snd beep for Hz.
+    const upperHz = {
+      'C#5': 554,
+      'D5': 587,
+      'D#5': 622,
+      'E5': 659,
+      'F5': 698,
+      'F#5': 740,
+      'G5': 784,
+      'G#5': 831,
+      'A5': 880,
+      'A#5': 932,
+      'B5': 988,
+      'C6': 1047,
+    };
+    void play(String note) {
+      final hz = upperHz[note];
+      final line = hz == null ? 'snd note $note 200' : 'snd beep $hz 200';
+      if (_lineBytes(line).length <=
+          (_mtu ?? (widget.testSend == null ? 23 : widget.testMtu)) - 3) {
+        _writeLine(line);
+      }
+    }
+
     return Padding(
       padding: const EdgeInsets.all(8),
       child: LayoutBuilder(
         builder: (context, size) {
-          final keyWidth = size.maxWidth / 8;
+          // Use available width after SafeArea/padding, not the display width.
+          final twoOctaves = landscape && size.maxWidth >= 900;
+          final whiteCount = twoOctaves ? whites.length : 8;
+          final keyWidth = size.maxWidth / whiteCount;
           final blackWidth = keyWidth * 0.6;
           return Stack(
             children: [
               Row(
                 children: List.generate(
-                  8,
+                  whiteCount,
                   (i) => Expanded(
                     child: _PianoKey(
-                      key: ValueKey('note-${notes[i]}'),
-                      label: names[i],
+                      key: ValueKey('note-${whites[i]}'),
+                      label: names[i % names.length],
                       sharp: false,
-                      onPress: () => _writeLine('snd note ${notes[i]} 200'),
+                      onPress: () => play(whites[i]),
                     ),
                   ),
                 ),
               ),
-              for (var i = 0; i < sharps.length; i++)
-                Positioned(
-                  left: keyWidth * boundaries[i] - blackWidth / 2,
-                  top: 0,
-                  width: blackWidth,
-                  height: size.maxHeight * 0.60,
-                  child: _PianoKey(
-                    key: ValueKey('note-${sharps[i]}'),
-                    label: '',
-                    sharp: true,
-                    onPress: () => _writeLine('snd note ${sharps[i]} 200'),
+              for (final entry in blacks.entries)
+                if (entry.key < whiteCount)
+                  Positioned(
+                    left: keyWidth * entry.key - blackWidth / 2,
+                    top: 0,
+                    width: blackWidth,
+                    height: size.maxHeight * 0.60,
+                    child: _PianoKey(
+                      key: ValueKey('note-${entry.value}'),
+                      label: '',
+                      sharp: true,
+                      onPress: () => play(entry.value),
+                    ),
                   ),
-                ),
             ],
           );
         },
@@ -717,56 +982,78 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (error == null) _writeLine('dsp text $text');
   }
 
-  Widget _textTab() => Padding(
-    padding: const EdgeInsets.all(16),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
+  Widget _textTab({required bool wide}) {
+    final field = TextField(
+      controller: _textController,
+      maxLines: 1,
+      decoration: InputDecoration(
+        labelText: '영어, 숫자와 기호',
+        errorText: _textError,
+        isDense: wide,
+      ),
+      onChanged: (_) {
+        if (_textError != null) setState(() => _textError = null);
+      },
+      onSubmitted: (_) => _sendText(),
+    );
+    final actions = Row(
       children: [
-        TextField(
-          controller: _textController,
-          maxLines: 1,
-          decoration: InputDecoration(
-            labelText: '영어, 숫자와 기호',
-            errorText: _textError,
-          ),
-          onChanged: (_) {
-            if (_textError != null) setState(() => _textError = null);
-          },
-          onSubmitted: (_) => _sendText(),
+        Expanded(
+          child: FilledButton(onPressed: _sendText, child: const Text('보여주기')),
         ),
-        const SizedBox(height: 12),
-        Row(
-          children: [
-            Expanded(
-              child: FilledButton(
-                onPressed: _sendText,
-                child: const Text('보여주기'),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: OutlinedButton(
-                onPressed: () => _writeLine('dsp clear'),
-                child: const Text('지우기'),
-              ),
-            ),
-          ],
+        const SizedBox(width: 8),
+        Expanded(
+          child: OutlinedButton(
+            onPressed: () => _writeLine('dsp clear'),
+            child: const Text('지우기'),
+          ),
         ),
       ],
-    ),
-  );
+    );
+    if (wide) {
+      return Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 840),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 24),
+            child: Row(
+              children: [
+                Expanded(child: field),
+                const SizedBox(width: 16),
+                Expanded(child: actions),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [field, const SizedBox(height: 12), actions],
+      ),
+    );
+  }
 
-  Widget _fxTab() {
+  Widget _fxTab({required bool wide}) {
+    Widget light(String label, String line) => FilledButton.tonal(
+      style: wide
+          ? FilledButton.styleFrom(minimumSize: const Size(112, 64))
+          : null,
+      onPressed: () => _writeLine(line),
+      child: Text(label),
+    );
     return Center(
       child: Wrap(
         spacing: 8,
         runSpacing: 8,
         alignment: WrapAlignment.center,
         children: [
-          _quickButton('Red', () => _writeLine('lit 255 0 0')),
-          _quickButton('Green', () => _writeLine('lit 0 255 0')),
-          _quickButton('Blue', () => _writeLine('lit 0 0 255')),
-          _quickButton('Off', () => _writeLine('lit 0 0 0')),
+          light('Red', 'lit 255 0 0'),
+          light('Green', 'lit 0 255 0'),
+          light('Blue', 'lit 0 0 255'),
+          light('Off', 'lit 0 0 0'),
         ],
       ),
     );
@@ -774,7 +1061,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Widget _quickButton(
     String label,
-    VoidCallback onTap, {
+    VoidCallback? onTap, {
     bool emphasis = false,
   }) {
     if (emphasis) {
@@ -793,7 +1080,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   // A 포트 보조 모터 — 주행 좌우와 따로 노는 자기만의 좌우. 방향표와 헷갈리지
   // 않게 색(tertiary)과 아이콘(겹화살표)을 다르게 둔다. 데드맨은 `aux stp`.
-  Widget _auxRow(ThemeData theme) {
+  Widget _auxRow(ThemeData theme, {double cellSize = 88, double gap = 88}) {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -803,6 +1090,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           mainAxisSize: MainAxisSize.min,
           children: [
             _PadCell(
+              size: cellSize,
               child: _DirButton(
                 Icons.keyboard_double_arrow_left,
                 'aux lft',
@@ -811,8 +1099,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 tertiary: true,
               ),
             ),
-            const SizedBox(width: 88),
+            SizedBox(width: gap),
             _PadCell(
+              size: cellSize,
               child: _DirButton(
                 Icons.keyboard_double_arrow_right,
                 'aux rgt',
@@ -827,39 +1116,36 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
   }
 
-  Widget _drivePad() {
-    return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const _PadCell(),
-              _PadCell(child: _DirButton(Icons.arrow_upward, 'drv fwd', this)),
-              const _PadCell(),
-            ],
-          ),
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              _PadCell(child: _DirButton(Icons.arrow_back, 'drv lft', this)),
-              _PadCell(child: _CenterStop(this)),
-              _PadCell(child: _DirButton(Icons.arrow_forward, 'drv rgt', this)),
-            ],
-          ),
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const _PadCell(),
-              _PadCell(
-                child: _DirButton(Icons.arrow_downward, 'drv rev', this),
-              ),
-              const _PadCell(),
-            ],
-          ),
-        ],
-      ),
+  Widget _drivePad({double cellSize = 88}) {
+    Widget cell([Widget? child]) => _PadCell(size: cellSize, child: child);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            cell(),
+            cell(_DirButton(Icons.arrow_upward, 'drv rev', this)),
+            cell(),
+          ],
+        ),
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            cell(_DirButton(Icons.arrow_back, 'drv rgt', this)),
+            cell(_CenterStop(this)),
+            cell(_DirButton(Icons.arrow_forward, 'drv lft', this)),
+          ],
+        ),
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            cell(),
+            cell(_DirButton(Icons.arrow_downward, 'drv fwd', this)),
+            cell(),
+          ],
+        ),
+      ],
     );
   }
 }
@@ -922,11 +1208,12 @@ class _PianoKeyState extends State<_PianoKey> {
 
 class _PadCell extends StatelessWidget {
   final Widget? child;
-  const _PadCell({this.child});
+  final double size;
+  const _PadCell({required this.size, this.child});
 
   @override
   Widget build(BuildContext context) {
-    return SizedBox(width: 88, height: 88, child: child ?? const SizedBox());
+    return SizedBox.square(dimension: size, child: child);
   }
 }
 

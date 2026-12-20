@@ -2,8 +2,8 @@
   description = "legoagent-config — 레고 탈을 쓴 에이전트 (RC car MVP)";
 
   inputs = {
-    # homeagent-config와 동일 핀 — Flutter 3.38.3 보장 (양쪽 앱 호환성)
-    nixpkgs.url = "github:NixOS/nixpkgs/e576e3c9cf9b";
+    # Cyborg의 nixos-config와 같은 26.11 계열. 정확한 리비전은 lock에 고정한다.
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     flake-utils.url = "github:numtide/flake-utils";
   };
 
@@ -26,9 +26,8 @@
           pip
         ]);
 
-        # Android SDK (Flutter APK 빌드용) — homeagent-config flake.nix 참조
-        # 라이센스 명시 수락.
-        # NDK 28.2.13676358은 Flutter 3.38.3 기본값. nixpkgs androidSdk는 read-only라
+        # Android SDK (Flutter APK 빌드용). 라이센스 명시 수락.
+        # NDK 28.2.13676358은 Flutter 3.50.1 기본값. nixpkgs androidSdk는 read-only라
         # Gradle 자동 설치가 실패하므로 여기서 미리 박는다.
         androidEnv = pkgs.androidenv.override { licenseAccepted = true; };
         androidComposition = androidEnv.composeAndroidPackages {
@@ -60,14 +59,17 @@
           ];
 
           shellHook = ''
-            # 프로젝트 venv — pybricksdev (PyPI only) 격리 설치
-            if [ ! -d .venv ]; then
-              echo "[legoagent] .venv 부트스트랩 — pybricksdev 설치"
-              ${python}/bin/python -m venv .venv --system-site-packages
-              .venv/bin/pip install --quiet --upgrade pip
-              .venv/bin/pip install --quiet pybricksdev
+            # 구버전 venv를 지우지 않고 현재 Nix Python과 같은 환경을 사용한다.
+            venv_dir="$PWD/.venv-${pkgs.python3.version}"
+            if [ -x "$venv_dir/bin/pybricksdev" ] || (
+              echo "[legoagent] $venv_dir 부트스트랩 — pybricksdev 설치"
+              ${python}/bin/python -m venv "$venv_dir" --system-site-packages &&
+                "$venv_dir/bin/python" -m pip install --quiet pybricksdev
+            ); then
+              export PATH="$venv_dir/bin:$PATH"
+            else
+              echo "[legoagent] pybricksdev 설치 실패 — 기본 Nix Python을 사용합니다." >&2
             fi
-            export PATH="$PWD/.venv/bin:$PATH"
             export LD_LIBRARY_PATH="${pkgs.libusb1}/lib:${pkgs.stdenv.cc.cc.lib}/lib:$LD_LIBRARY_PATH"
 
             HOST_IP=$(${pkgs.iproute2}/bin/ip -4 -o route get 1.1.1.1 2>/dev/null \
@@ -91,8 +93,8 @@
           name = "legoagent-flutter";
 
           packages = with pkgs; [
-            flutter      # Flutter SDK 3.38.3 (homeagent와 동일)
-            androidSdk   # Android SDK 34/35
+            flutter      # Flutter SDK 3.50.1 (nixpkgs 26.11)
+            androidSdk   # Android SDK 34/35/36
             jdk17        # Gradle 빌드용 JDK
             just git
             ripgrep fd jq
